@@ -2,7 +2,7 @@ import createFetchClient, { type Middleware } from "openapi-fetch";
 import createQueryClient from "openapi-react-query";
 import type { paths } from "./schema";
 import { ApiError, deriveErrorMessage, retryAfterMs } from "./client";
-import { getAuthHeaderName, getAuthToken, getRequestBaseUrl, reportError } from "./runtime";
+import { getAuthHeaderName, getAuthToken, getRequestBaseUrl, guardedFetch, reportError } from "./runtime";
 import { resolveRequestUrl } from "./resolveApiBase";
 
 const BaseAwareRequest = function (url: string, init?: RequestInit): Request {
@@ -74,13 +74,13 @@ const jsonMiddleware = (report: (message: string) => void): Middleware => ({
  */
 export const fetchClient = createFetchClient<paths>({
   Request: BaseAwareRequest,
-  fetch: (request) => globalThis.fetch(request),
+  fetch: (request) => guardedFetch(request),
 });
 fetchClient.use(jsonMiddleware(reportError));
 
 export const backgroundFetchClient = createFetchClient<paths>({
   Request: BaseAwareRequest,
-  fetch: (request) => globalThis.fetch(request),
+  fetch: (request) => guardedFetch(request),
 });
 backgroundFetchClient.use(jsonMiddleware(() => {}));
 
