@@ -313,6 +313,69 @@ def test_sync_text_completion_stream_maps_upstream_failure_after_content() -> No
     assert (error.value.model, error.value.llm_provider) == ("test-model", "openai")
 
 
+class _StreamWithFailedClose:
+    def __init__(self, exhausted: bool, provider_close_fails: bool) -> None:
+        self.exhausted: Final = exhausted
+        self.provider_close_fails: Final = provider_close_fails
+        self.released = False
+
+    def __iter__(self) -> "_StreamWithFailedClose":
+        return self
+
+    def __next__(self) -> ModelResponseStream:
+        if self.exhausted:
+            raise StopIteration
+        raise RuntimeError("upstream disconnected")
+
+    def __aiter__(self) -> "_StreamWithFailedClose":
+        return self
+
+    async def __anext__(self) -> ModelResponseStream:
+        if self.exhausted:
+            raise StopAsyncIteration
+        raise RuntimeError("upstream disconnected")
+
+    def close(self) -> None:
+        if self.provider_close_fails:
+            raise OSError("provider close failed")
+
+    async def aclose(self) -> None:
+        self.close()
+
+    def release(self) -> None:
+        self.released = True
+        if not self.provider_close_fails:
+            raise OSError("release callback failed")
+
+    async def arelease(self) -> None:
+        self.release()
+
+
+@pytest.mark.parametrize("exhausted", (False, True), ids=("failure", "exhaustion"))
+@pytest.mark.parametrize("provider_close_fails", (False, True), ids=("release", "provider-close"))
+def test_sync_text_stream_cleanup_cannot_replace_iteration_outcome(exhausted: bool, provider_close_fails: bool) -> None:
+    source: Final = _StreamWithFailedClose(exhausted, provider_close_fails)
+    stream: Final = TextCompletionStreamWrapper(source, model="test-model", custom_llm_provider="openai")
+    stream.set_close_callback(source.release)
+    with pytest.raises(StopIteration if exhausted else APIConnectionError, match=None if exhausted else "upstream"):
+        next(stream)
+    assert source.released
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exhausted", (False, True), ids=("failure", "exhaustion"))
+@pytest.mark.parametrize("provider_close_fails", (False, True), ids=("release", "provider-close"))
+async def test_async_text_stream_cleanup_cannot_replace_iteration_outcome(
+    exhausted: bool, provider_close_fails: bool
+) -> None:
+    source: Final = _StreamWithFailedClose(exhausted, provider_close_fails)
+    stream: Final = TextCompletionStreamWrapper(source, model="test-model")
+    stream.set_async_close_callback(source.arelease)
+    with pytest.raises(StopAsyncIteration if exhausted else RuntimeError, match=None if exhausted else "upstream"):
+        await anext(stream)
+    assert source.released
+
+
 _DEPLOYMENT_PARAMS: Final = {
     "api_base": "https://relay.example/v1",
     "metadata": {"model_group": "instruct-alias", "deployment": "text-completion-openai/gpt-instruct"},
