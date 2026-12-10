@@ -4378,3 +4378,65 @@ async def test_mcp_http_client_factory_wires_listing_session_hooks_and_retry() -
             await http_client.post("https://example.test/fail")
         assert http_client.post_failure.done()
         assert isinstance(http_client.post_failure.result(), httpx2.HTTPStatusError)
+
+
+@pytest.mark.asyncio
+async def test_mcp_client_lease_helpers_defer_on_read_error_and_delete_when_idle() -> None:
+    from collections.abc import Sequence
+
+    deleted: Final[list[str]] = []
+    marked_closed: Final[list[tuple[str, str, float]]] = []
+
+    class _FakeCoordinator:
+        def __init__(self, *, remaining: float | Exception, closed: frozenset[tuple[str, str]] = frozenset()) -> None:
+            self._remaining = remaining
+            self._closed = closed
+
+        async def hold_active(self, server_url: str, session_id: str, token: str, hold_seconds: float) -> None:
+            return None
+
+        async def release_active(self, server_url: str, session_id: str, token: str, idle_seconds: float) -> None:
+            return None
+
+        async def remaining_hold_seconds(self, server_url: str, session_id: str) -> float:
+            if isinstance(self._remaining, Exception):
+                raise self._remaining
+            return self._remaining
+
+        async def mark_closed(self, server_url: str, session_id: str, ttl_seconds: float) -> None:
+            marked_closed.append((server_url, session_id, ttl_seconds))
+
+        async def filter_closed(self, sessions: Sequence[tuple[str, str]]) -> frozenset[tuple[str, str]]:
+            return frozenset(key for key in sessions if key in self._closed)
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            deleted.append(request.headers.get("mcp-session-id", ""))
+            return httpx2.Response(204)
+        return httpx2.Response(200)
+
+    client: Final = MCPClient(
+        server_url="https://lease.example/mcp",
+        transport_type=MCPTransport.http,
+        upstream_transport=httpx2.MockTransport(handler),
+    )
+
+    assert MCPClient._defer_delay(None, budget=100.0, step=30.0) == 30.0
+    assert MCPClient._defer_delay(None, budget=10.0, step=30.0) == 10.0
+    assert MCPClient._defer_delay(None, budget=0.0, step=30.0) == 0.0
+    assert MCPClient._defer_delay(12.5, budget=100.0, step=30.0) == 12.5
+    assert MCPClient._defer_delay(0.0, budget=100.0, step=30.0) == 0.0
+
+    failing: Final = _FakeCoordinator(remaining=RuntimeError("redis down"))
+    assert await client._remaining_listing_session_hold(failing, "sid-1") is None
+
+    idle: Final = _FakeCoordinator(remaining=0.0)
+    await client._terminate_listing_session(
+        {},
+        {"Mcp-Session-Id": "sid-1"},
+        lease_coordinator=idle,
+        session_id="sid-1",
+    )
+    assert deleted == ["sid-1"]
+    assert len(marked_closed) == 1
+    assert marked_closed[0][:2] == ("https://lease.example/mcp", "sid-1")
