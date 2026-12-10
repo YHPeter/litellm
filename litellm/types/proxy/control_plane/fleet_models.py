@@ -111,6 +111,7 @@ class ManagedFleetModel(BaseModel, frozen=True):
     revision: str
     tpm: int | None = None
     rpm: int | None = None
+    deleted: bool = False
 
 
 class FleetModelSummary(ManagedFleetModel, frozen=True):
@@ -128,7 +129,7 @@ class ModelDataplaneStatus(BaseModel, frozen=True):
     applied_revision: str | None
     attempted_revision: str | None
     last_error: str | None
-    state: Literal["pending", "unreachable", "applied", "drifted", "error"]
+    state: Literal["pending", "unreachable", "applied", "drifted", "error", "deleted"]
 
 
 class FleetModelStatus(ManagedFleetModel, frozen=True):
