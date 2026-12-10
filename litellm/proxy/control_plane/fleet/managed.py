@@ -2,7 +2,7 @@ import asyncio
 from collections.abc import AsyncGenerator, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from typing import Final, Generic, Literal
+from typing import Final, Generic, Literal, TypeAlias
 
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -61,7 +61,7 @@ class Observed:
     drifted: bool
 
 
-Observation = Observed | Failure | None
+Observation: TypeAlias = Observed | Failure | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,7 +338,7 @@ class _Moved:
         return self.target.regional_id
 
 
-ProgressState = Literal["pending", "unreachable", "applied", "drifted", "error"]
+ProgressState: TypeAlias = Literal["pending", "unreachable", "applied", "drifted", "error"]
 
 
 def progress(target: Mapped, observation: Observation) -> tuple[str | None, str | None, ProgressState]:
