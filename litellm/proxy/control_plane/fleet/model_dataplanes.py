@@ -10,6 +10,7 @@ from litellm.proxy.control_plane.dataplanes.client import (
 )
 from litellm.proxy.control_plane.dataplanes.registry import Dataplane
 from litellm.proxy.control_plane.fleet.access import SERVICE_CALLER, regional_failure
+from litellm.proxy.control_plane.fleet.kind import Inventoried
 from litellm.proxy.control_plane.store.fleet_models import ModelTarget
 from litellm.types.proxy.control_plane.fleet_models import (
     FLEET_MODEL_OWNERSHIP_FIELD,
@@ -36,14 +37,28 @@ class _Page(BaseModel, frozen=True):
 _PAGE: Final = TypeAdapter(_Page)
 
 
-async def lookup_model(client: DataplaneClient, dataplane: Dataplane, name: str) -> ModelTarget | Failure:
+async def list_models(client: DataplaneClient, dataplane: Dataplane) -> tuple[_Entry, ...] | Failure:
     result: Final = await client.get(dataplane, "/model/info", SERVICE_CALLER)
     if not isinstance(result, DataplaneReply) or not 200 <= result.status < 300:
         return regional_failure(result)
     page: Final = parse_reply(result, _PAGE)
-    if isinstance(page, Failure):
-        return page
-    matches: Final = tuple(entry for entry in page.data if entry.model_name == name)
+    return page if isinstance(page, Failure) else page.data
+
+
+async def inventory_models(client: DataplaneClient, dataplane: Dataplane) -> tuple[Inventoried, ...] | Failure:
+    entries: Final = await list_models(client, dataplane)
+    if isinstance(entries, Failure):
+        return entries
+    return tuple(
+        Inventoried(entry.model_info.id, entry.model_name) for entry in entries if entry.model_info.id is not None
+    )
+
+
+async def lookup_model(client: DataplaneClient, dataplane: Dataplane, name: str) -> ModelTarget | Failure:
+    entries: Final = await list_models(client, dataplane)
+    if isinstance(entries, Failure):
+        return entries
+    matches: Final = tuple(entry for entry in entries if entry.model_name == name)
     if len(matches) != 1 or matches[0].model_info.id is None:
         return Failure("Exactly one deployment must match the exact model name.")
     model_id: Final = matches[0].model_info.id
