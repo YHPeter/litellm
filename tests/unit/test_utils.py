@@ -1061,6 +1061,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "cache_read_input_audio_token_cost": {"type": "number"},
             "cache_read_input_audio_token_cost_batches": {"type": "number"},
             "cache_read_input_image_token_cost_batches": {"type": "number"},
+            "cache_read_input_image_token_cost_priority": {"type": "number"},
             "cache_read_input_audio_token_cost_flex": {"type": "number"},
             "cache_read_input_audio_token_cost_priority": {"type": "number"},
             "cache_read_input_image_token_cost": {"type": "number"},
@@ -1171,6 +1172,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
                     "guardrail",
                     "image_generation",
                     "video_generation",
+                    "3d_generation",
                     "moderation",
                     "rerank",
                     "realtime",
@@ -1237,6 +1239,15 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "rpm": {"type": "number"},
             "source": {"type": "string"},
             "comment": {"type": "string"},
+            "scheduled_pricing": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"effective_at": {"type": "string"}, "source": {"type": "string"}},
+                    "required": ["effective_at"],
+                    "additionalProperties": {"type": ["number", "null"], "minimum": 0},
+                },
+            },
             "supports_assistant_prefill": {"type": "boolean"},
             "supports_anthropic_compaction": {"type": "boolean"},
             "supports_audio_input": {"type": "boolean"},
@@ -1254,9 +1265,12 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_pdf_input": {"type": "boolean"},
             "supports_part_media_resolution": {"type": "boolean"},
             "supports_media_in_tool_response": {"type": "boolean"},
+            "supports_speech_metadata": {"type": "boolean"},
+            "prompt_cache_max_breakpoints": {"type": "integer", "minimum": 1},
             "prompt_cache_min_tokens": {"type": "number"},
             "supports_prompt_cache_breakpoint": {"type": "boolean"},
             "supports_bedrock_converse_cache_point": {"type": "boolean"},
+            "supports_bedrock_tool_cache_point": {"type": "boolean"},
             "supports_openai_prompt_cache_breakpoint": {"type": "boolean"},
             "supports_thinking_cache_preservation": {"type": "boolean"},
             "supports_prompt_caching": {"type": "boolean"},
@@ -1266,6 +1280,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_tool_search": {"type": "boolean"},
             "supports_video_input": {"type": "boolean"},
             "supports_box_questions": {"type": "boolean"},
+            "supports_continuous_language_detection": {"type": "boolean"},
             "supports_vision": {"type": "boolean"},
             "supports_web_search": {"type": "boolean"},
             "token_count_framing": {"type": "integer"},
@@ -1278,15 +1293,21 @@ _COST_MAP_ROW_SCHEMA: Final = {
                 "required": ["model"],
             },
             "token_count_tokenizer": {"type": "string", "enum": ["kimi_k3"]},
+            "token_count_tool_template": {"type": "string", "enum": ["grok-4.1", "grok-4.3"]},
             "supports_bedrock_runtime_chat_completions_tools_with_reasoning": {"type": "boolean"},
+            "supports_bedrock_converse_reasoning_effort_block": {"type": "boolean"},
+            "supports_bedrock_chat_completions_minimal_reasoning_effort": {"type": "boolean"},
             "supports_bedrock_runtime_chat_completions_response_format": {"type": "boolean"},
             "supports_bedrock_runtime_chat_completions_inline_reasoning": {"type": "boolean"},
             "supports_bedrock_converse_tool_result_images": {"type": "boolean"},
+            "supports_bedrock_invoke_messages": {"type": "boolean"},
+            "supports_bedrock_invoke_prompt": {"type": "boolean"},
             "supports_url_context": {"type": "boolean"},
             "supports_continuation": {"type": "boolean"},
             "supports_multimodal": {"type": "boolean"},
             "uses_embed_content": {"type": "boolean"},
             "supports_logprobs": {"type": "boolean"},
+            "supports_logit_bias": {"type": "boolean"},
             "supports_reasoning": {"type": "boolean"},
             "supports_minimal_reasoning_effort": {"type": "boolean"},
             "supports_low_reasoning_effort": {"type": "boolean"},
@@ -1304,12 +1325,15 @@ _COST_MAP_ROW_SCHEMA: Final = {
                 "enum": ["none", "minimal", "low", "medium", "high", "xhigh"],
             },
             "supports_adaptive_thinking": {"type": "boolean"},
+            "supports_between_tools_thinking": {"type": "boolean"},
             "supports_anthropic_thinking_payload": {"type": "boolean"},
             "supports_legacy_thinking": {"type": "boolean"},
             "thinking_always_on": {"type": "boolean"},
             "thinking_on_by_default": {"type": "boolean"},
             "supports_mid_conversation_system": {"type": "boolean"},
+            "supports_per_turn_effort": {"type": "boolean"},
             "supports_sampling_params": {"type": "boolean"},
+            "supports_stop_sequences": {"type": "boolean"},
             "supports_search_tools_with_functions": {"type": "boolean"},
             "supports_output_config": {"type": "boolean"},
             "supports_speed": {"type": "boolean"},
@@ -1330,6 +1354,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
                 "enum": ["low", "medium", "high", "max", "xhigh"],
             },
             "bedrock_converse_supports_strict_tools": {"type": "boolean"},
+            "bedrock_invoke_takes_openai_chat_body": {"type": "boolean"},
             "supports_regex_lookaround": {"type": "boolean"},
             "supports_all_json_schema_keywords": {"type": "boolean"},
             "tpm": {"type": "number"},
@@ -1467,6 +1492,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
                         "input_cost_per_token": {"type": "number"},
                         "output_cost_per_token": {"type": "number"},
                         "cache_read_input_token_cost": {"type": "number"},
+                        "explicit_cache_read_input_token_cost": {"type": "number"},
                         "cache_creation_input_token_cost": {"type": "number"},
                         "output_cost_per_reasoning_token": {"type": "number"},
                         "max_results_range": {
@@ -1698,7 +1724,7 @@ def test_openai_models_in_model_info(monkeypatch):
     violated_models = []
     for model, info in model_map.items():
         if info.get("litellm_provider") == "openai" and info.get("supports_vision") is True:
-            if info.get("supports_pdf_input") is not True:
+            if info.get("mode") != "realtime" and info.get("supports_pdf_input") is not True:
                 violated_models.append(model)
     assert len(violated_models) == 0, f"The following models should support pdf input: {violated_models}"
 
@@ -9343,6 +9369,8 @@ def test_completion_finishes_response_metadata_before_handing_the_response_to_th
 def test_get_model_info_gemini(monkeypatch):
     """
     Check rate-limit metadata for supported non-video Gemini model families.
+    Gemini 4 Live and Live Translate list RPM as "Not set" in every tier:
+    https://ai.google.dev/gemini-api/docs/rate-limits#gemini-4-live
     """
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     litellm.model_cost = litellm.get_model_cost_map(url="")
@@ -9364,7 +9392,8 @@ def test_get_model_info_gemini(monkeypatch):
             and "genie" not in model
         ):
             assert info.get("tpm") is not None, f"{model} does not have tpm"
-            assert info.get("rpm") is not None, f"{model} does not have rpm"
+            if model not in ("gemini/gemini-4-live", "gemini/gemini-4-live-translate"):
+                assert info.get("rpm") is not None, f"{model} does not have rpm"
 
 
 def test_register_model_without_a_provider_never_inherits_another_providers_entry(

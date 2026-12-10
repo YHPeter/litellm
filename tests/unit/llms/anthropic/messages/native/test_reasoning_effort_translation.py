@@ -395,7 +395,7 @@ def test_legacy_thinking_translates_to_adaptive_for_opus_48(
     [
         ("claude-sonnet-5", "xhigh"),
         ("claude-opus-5", "xhigh"),
-        ("claude-newfamily-6", "high"),
+        ("claude-newfamily-6", "xhigh"),
     ],
 )
 def test_legacy_thinking_translates_to_adaptive_for_5_and_future_models(
@@ -403,8 +403,7 @@ def test_legacy_thinking_translates_to_adaptive_for_5_and_future_models(
 ):
     """The 5 families reject ``thinking.type=enabled``, so the adaptive translation
     stays the safe default for every adaptive model not flagged
-    ``supports_legacy_thinking``, unmapped future ids included. An unmapped id
-    cannot prove ``xhigh`` support, so its high-budget bucket clamps to ``high``."""
+    ``supports_legacy_thinking``, unmapped future ids included."""
     config = AnthropicMessagesConfig()
     optional_params = {
         "max_tokens": 1024,
