@@ -43,6 +43,7 @@ import pytest
 
 import litellm
 from litellm import Router
+from litellm.router_config import hide_router_debug_in_errors
 
 _RECEIVED_MODEL_GROUP_PHRASE = "failed with the error above"
 _AVAILABLE_FALLBACKS_PHRASE = "No fallback was attempted"
@@ -158,6 +159,23 @@ async def test_flag_on_shows_received_model_group(monkeypatch: pytest.MonkeyPatc
     assert _RECEIVED_MODEL_GROUP_PHRASE in msg, msg
     assert _AVAILABLE_FALLBACKS_PHRASE in msg, msg
     assert _INTERNAL_MODEL_GROUP_NAME in msg, msg
+
+
+@pytest.mark.asyncio
+async def test_request_scope_hides_diagnostics_only_for_that_call() -> None:
+    router: Final = _router_with_rate_limit_failure()
+
+    async def error_message() -> str:
+        with pytest.raises(litellm.RateLimitError) as failure:
+            await router.acompletion(model=_INTERNAL_MODEL_GROUP_NAME, messages=[{"role": "user", "content": "hi"}])
+        return failure.value.message
+
+    with hide_router_debug_in_errors():
+        restricted: Final = await error_message()
+    ordinary: Final = await error_message()
+
+    assert _RECEIVED_MODEL_GROUP_PHRASE not in restricted, restricted
+    assert _RECEIVED_MODEL_GROUP_PHRASE in ordinary, ordinary
 
 
 # --- Site 2: ContextWindowExceededError fallback hint ------------------------

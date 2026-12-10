@@ -8,7 +8,9 @@ at its start. This module is the only router code that reads ``litellm.*`` setti
 """
 
 import itertools
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
@@ -64,6 +66,21 @@ class RouterDynamicConfig:
 
 
 _versions: Final = itertools.count(1)
+_HIDE_ROUTER_DEBUG: Final = ContextVar("hide_router_debug_in_errors", default=False)
+
+
+@contextmanager
+def hide_router_debug_in_errors() -> Generator[None]:
+    """Omit router topology from errors in this request without changing process settings."""
+    reset: Final = _HIDE_ROUTER_DEBUG.set(True)
+    try:
+        yield
+    finally:
+        _HIDE_ROUTER_DEBUG.reset(reset)
+
+
+def _expose_router_debug_in_errors() -> bool:
+    return not _HIDE_ROUTER_DEBUG.get() and litellm.expose_router_debug_in_errors
 
 
 def detached(value: object) -> object:
@@ -107,7 +124,7 @@ def current_dynamic_config() -> RouterDynamicConfig:
         drop_params=litellm.drop_params,
         disable_token_counter=litellm.disable_token_counter,
         provider_list=litellm.provider_list,
-        expose_router_debug_in_errors=litellm.expose_router_debug_in_errors,
+        expose_router_debug_in_errors=_expose_router_debug_in_errors(),
         redact_user_api_key_info=litellm.redact_user_api_key_info,
         model_alias_map=litellm.model_alias_map,
         model_cost=litellm.model_cost,
@@ -137,7 +154,6 @@ _LIVE_SOURCES: Final = MappingProxyType(
         "drop_params": "drop_params",
         "disable_token_counter": "disable_token_counter",
         "provider_list": "provider_list",
-        "expose_router_debug_in_errors": "expose_router_debug_in_errors",
         "redact_user_api_key_info": "redact_user_api_key_info",
         "model_alias_map": "model_alias_map",
         "model_cost": "model_cost",
@@ -157,6 +173,10 @@ class LiveDynamicConfig:
     """``RouterDynamicConfig``'s fields read from the process settings at access time, with no snapshot."""
 
     __slots__ = ()
+
+    @property
+    def expose_router_debug_in_errors(self) -> bool:
+        return _expose_router_debug_in_errors()
 
     def __getattr__(self, name: str) -> object:
         source: Final = _LIVE_SOURCES.get(name)
