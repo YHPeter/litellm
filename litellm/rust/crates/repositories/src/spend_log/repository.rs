@@ -383,7 +383,7 @@ mod tests {
             )
             .await?;
         let window = repository
-            .find_window_spend(
+            .window_spend(
                 super::SpendLogOwner::Key,
                 "hashed",
                 chrono::DateTime::UNIX_EPOCH,
