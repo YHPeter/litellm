@@ -24,6 +24,7 @@ from typing_extensions import Self
 
 from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.litellm_core_utils.dot_notation_indexing import get_nested_value
 from litellm.proxy.mcp_server.auth_profiles import profile_secrets_digest
 from litellm.proxy.mcp_server.lens import BuiltinLensServer
 from litellm.proxy.mcp_server.policy_freshness import validated_listing
@@ -32,6 +33,8 @@ from litellm.proxy.mcp_server.result_conversion import age_freshness, aggregate_
 if TYPE_CHECKING:
     from mcp.types import ListToolsResult, PaginatedRequestParams, PaginatedResult
 
+    from litellm.mcp_client.client import ToolListingSessionLeaseCoordinator
+    from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.mcp_server.contracts import CatalogListRequest, CatalogListResult, OperationContext
     from litellm.proxy.mcp_server.db import OAuthCredentialPayload
     from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing, ServerOutcome
@@ -1061,6 +1064,153 @@ async def get_filtered_server_tools(
         return ListToolsResult(tools=[]), classify_list_exception(e)
 
 
+class _AsyncLeaseRedisClient(Protocol):
+    def zadd(self, name: str, mapping: Mapping[str, float]) -> Awaitable[int]: ...
+    def zrem(self, name: str, *values: str) -> Awaitable[int]: ...
+    def zremrangebyscore(self, name: str, min: float | str, max: float | str) -> Awaitable[int]: ...
+    def zrevrange(
+        self, name: str, start: int, end: int, *, withscores: bool = False
+    ) -> Awaitable[Sequence[tuple[object, float]]]: ...
+    def eval(self, script: str, numkeys: int, *keys_and_args: str) -> Awaitable[object]: ...
+    def set(self, name: str, value: str, *, ex: int) -> Awaitable[object]: ...
+
+
+_REFRESH_LEASE_TTL_LUA: Final = (
+    "local top = redis.call('ZREVRANGE', KEYS[1], 0, 0, 'WITHSCORES')\n"
+    "if #top < 2 then return 0 end\n"
+    "local remaining = tonumber(top[2]) - tonumber(ARGV[1])\n"
+    "if remaining <= 0 then return 0 end\n"
+    "return redis.call('EXPIRE', KEYS[1], math.max(1, math.floor(remaining) + 6))\n"
+)
+
+
+class _AsyncLeaseRedisCache(Protocol):
+    def init_async_client(self) -> object: ...
+    def check_and_fix_namespace(self, key: str) -> str: ...
+    def async_batch_get_counts(
+        self,
+        key_list: list[str],  # mutable-ok: matches RedisCache.async_batch_get_counts
+    ) -> Awaitable[tuple[int | None, ...]]: ...
+
+
+class _RedisToolListingSessionLeaseCoordinator:
+    def __init__(self, cache: _AsyncLeaseRedisCache) -> None:
+        self._cache = cache
+
+    def _key(self, server_url: str, session_id: str) -> str:
+        digest: Final = hashlib.sha256(f"{server_url}\0{session_id}".encode()).hexdigest()
+        return self._cache.check_and_fix_namespace(f"mcp:listing_session_lease:{digest}")
+
+    def _closed_raw_key(self, server_url: str, session_id: str) -> str:
+        digest: Final = hashlib.sha256(f"{server_url}\0{session_id}".encode()).hexdigest()
+        return f"mcp:listing_session_closed:{digest}"
+
+    def _client(self) -> _AsyncLeaseRedisClient:
+        return cast(_AsyncLeaseRedisClient, self._cache.init_async_client())  # cast-ok: redis-py async client
+
+    async def hold_active(self, server_url: str, session_id: str, token: str, hold_seconds: float) -> None:
+        if hold_seconds <= 0:
+            return
+        now: Final = time.time()
+        key: Final = self._key(server_url, session_id)
+        client: Final = self._client()
+        await client.zremrangebyscore(key, "-inf", now)
+        await client.zadd(key, {f"active:{token}": now + hold_seconds})
+        await self._refresh_ttl(client, key, now)
+
+    async def release_active(self, server_url: str, session_id: str, token: str, idle_seconds: float) -> None:
+        now: Final = time.time()
+        key: Final = self._key(server_url, session_id)
+        client: Final = self._client()
+        if idle_seconds > 0:
+            await client.zadd(key, {f"idle:{token}": now + idle_seconds})
+        await client.zrem(key, f"active:{token}")
+        await client.zremrangebyscore(key, "-inf", now)
+        await self._refresh_ttl(client, key, now)
+
+    async def remaining_hold_seconds(self, server_url: str, session_id: str) -> float:
+        now: Final = time.time()
+        key: Final = self._key(server_url, session_id)
+        client: Final = self._client()
+        await client.zremrangebyscore(key, "-inf", now)
+        max_deadline: Final = await self._max_deadline(client, key)
+        return max(0.0, max_deadline - now)
+
+    async def mark_closed(self, server_url: str, session_id: str, ttl_seconds: float) -> None:
+        if ttl_seconds <= 0:
+            return
+        key: Final = self._cache.check_and_fix_namespace(self._closed_raw_key(server_url, session_id))
+        await self._client().set(key, "1", ex=max(1, int(ttl_seconds)))
+
+    async def filter_closed(self, sessions: Sequence[tuple[str, str]]) -> frozenset[tuple[str, str]]:
+        if not sessions:
+            return frozenset()
+        keys: Final = [self._closed_raw_key(server_url, session_id) for server_url, session_id in sessions]
+        values: Final = await self._cache.async_batch_get_counts(keys)
+        return frozenset(session for session, value in zip(sessions, values) if value is not None)
+
+    async def _refresh_ttl(self, client: _AsyncLeaseRedisClient, key: str, now: float) -> None:
+        await client.eval(_REFRESH_LEASE_TTL_LUA, 1, key, repr(now))
+
+    async def _max_deadline(self, client: _AsyncLeaseRedisClient, key: str) -> float:
+        top: Final = await client.zrevrange(key, 0, 0, withscores=True)
+        if not top:
+            return 0.0
+        _, score = top[0]
+        return float(score)
+
+
+def _runtime_listing_session_lease_coordinator() -> ToolListingSessionLeaseCoordinator | None:  # pyright: ignore[reportUnusedFunction]  # wired in follow-up catalog pagination PR
+    from litellm.proxy.proxy_server import redis_usage_cache  # noqa: PLC0415  # runtime global
+
+    return None if redis_usage_cache is None else _RedisToolListingSessionLeaseCoordinator(redis_usage_cache)
+
+
+def _verified_jwt_identity(caller: UserAPIKeyAuth) -> tuple[str | None, str | None, str] | None:
+    if caller.api_key is not None or caller.user_id is not None or not caller.jwt_claims:
+        return None
+    from litellm.proxy.proxy_server import litellm_jwtauth  # noqa: PLC0415  # runtime global
+
+    claims: Final = caller.jwt_claims
+    field: Final = litellm_jwtauth.end_user_id_jwt_field
+    claim: Final[object] = get_nested_value(data=claims, key_path=field) if field else None
+    sub: Final = claims.get("sub")
+    sub_str: Final = sub if isinstance(sub, str) and sub else None
+    customer_id: Final = (
+        str(claim) if isinstance(claim, (str, int)) and not isinstance(claim, bool) and str(claim) else sub_str
+    )
+    iss: Final = claims.get("iss")
+    return (iss if isinstance(iss, str) and iss else None, sub_str, customer_id) if customer_id is not None else None
+
+
+def _retention_owner_scope(  # pyright: ignore[reportUnusedFunction]  # wired in follow-up catalog pagination PR
+    context: OperationContext,
+    *,
+    server_auth_header: Mapping[str, str] | str | None = None,
+    extra_headers: Mapping[str, str] | None = None,
+) -> str:
+    caller: Final = context.user_api_key_auth
+    gateway_identity: Final = (
+        caller.model_dump(include={"api_key", "user_id", "team_id", "org_id", "user_role"}, mode="json")
+        if caller is not None
+        else None
+    )
+    jwt_identity: Final = _verified_jwt_identity(caller) if caller is not None else None
+    forwarded_auth: Final = next(
+        (value for key, value in (extra_headers or {}).items() if key.lower() == "authorization"),
+        None,
+    )
+    material: Final[object] = (
+        ("gateway", gateway_identity, jwt_identity)
+        if gateway_identity is not None
+        and (any(value is not None for value in gateway_identity.values()) or jwt_identity is not None)
+        else ("delegated", server_auth_header)
+        if server_auth_header is not None
+        else ("delegated", None, forwarded_auth)
+    )
+    return hashlib.sha256(json.dumps(material, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def _caller_scope(context: OperationContext, servers: Sequence[MCPServer]) -> str:
     from litellm.proxy.mcp_server.utils import upstream_credential_headers
 
@@ -1074,6 +1224,7 @@ def _caller_scope(context: OperationContext, servers: Sequence[MCPServer]) -> st
     profile_ids: Final = tuple(
         sorted((server.server_id, server.auth_profile_id) for server in servers if server.auth_profile_id is not None)
     )
+    jwt_identity: Final = _verified_jwt_identity(caller) if caller is not None else None
     material: Final = (
         caller.model_dump(include={"api_key", "user_id", "team_id", "org_id", "end_user_id", "user_role"}, mode="json")
         if caller is not None
@@ -1086,6 +1237,7 @@ def _caller_scope(context: OperationContext, servers: Sequence[MCPServer]) -> st
         context.protocol_version,
         context.mcp_proxy_mode,
         *((profile_ids,) if profile_ids else ()),
+        *((jwt_identity,) if jwt_identity is not None else ()),
     )
     return hashlib.sha256(json.dumps(material, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
