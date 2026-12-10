@@ -660,8 +660,7 @@ mod tests {
     -> Result<(), Box<dyn StdError>> {
         let watch = silent(None)?;
 
-        let waited =
-            tokio::time::timeout(Duration::from_secs(3600), watch.refused()).await;
+        let waited = tokio::time::timeout(Duration::from_secs(3600), watch.refused()).await;
 
         assert!(waited.is_err());
         Ok(())
