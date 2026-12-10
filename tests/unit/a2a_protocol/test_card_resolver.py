@@ -4,6 +4,7 @@ Mock tests for LiteLLMA2ACardResolver.
 Tests that the card resolver tries both old and new well-known paths.
 """
 
+import sys
 from types import SimpleNamespace
 from typing import Any, Final
 from unittest.mock import MagicMock, patch
@@ -11,6 +12,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 
+import litellm
 from litellm.a2a_protocol.card_resolver import (
     LiteLLMA2ACardResolver,
     fix_agent_card_url,
@@ -347,3 +349,21 @@ async def test_card_resolver_discovery_error_is_404_when_every_probe_is_404():
         await resolver.get_agent_card()
 
     assert raised.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_a2a_package_imports_without_the_sdk_and_its_calls_ask_for_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(litellm, "a2a_protocol", raising=False)
+    with patch.dict(sys.modules, {"a2a": None}):
+        for name in tuple(sys.modules):
+            if name.startswith("a2a."):
+                sys.modules[name] = None
+            elif name == "litellm.a2a_protocol" or name.startswith("litellm.a2a_protocol."):
+                del sys.modules[name]
+
+        from litellm.a2a_protocol.main import aget_agent_card
+        from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import validate_runtime_arns
+
+        assert validate_runtime_arns([]) == frozenset()
+        with pytest.raises(ImportError, match="pip install a2a-sdk"):
+            await aget_agent_card(base_url="http://agent.test")

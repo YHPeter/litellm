@@ -53,7 +53,7 @@ if TYPE_CHECKING:
         ) -> AgentCard: ...
 
 else:
-    _SdkCardResolver: Final = _A2ACardResolver
+    _SdkCardResolver: Final = _A2ACardResolver or object
 
 
 @runtime_checkable
